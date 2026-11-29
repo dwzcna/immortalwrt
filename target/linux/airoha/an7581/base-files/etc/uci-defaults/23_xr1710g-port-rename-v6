@@ -1,0 +1,76 @@
+#!/bin/sh
+# Rename XR1710G physical ports: wan->wan10g0 lan2->lan10g0 lan3->lan1g1 lan4->lan1g2.
+# Runs after 22_airoha-network-migrate-v5 so legacy layouts are already in the
+# wan/lan2/lan3/lan4 form; upgrade with preserved config keeps working.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+
+rename_needed=0
+
+check_value() {
+	case "$1" in
+	wan|wan.*|wan:*|lan2|lan2.*|lan2:*|lan3|lan3.*|lan3:*|lan4|lan4.*|lan4:*)
+		rename_needed=1 ;;
+	esac
+}
+
+map_value() {
+	local value="$1" base="${1%%[.:]*}" suffix
+	suffix="${value#"$base"}"
+	case "$base" in
+	wan)  base=wan10g0 ;;
+	lan2) base=lan10g0 ;;
+	lan3) base=lan1g1 ;;
+	lan4) base=lan1g2 ;;
+	esac
+	printf '%s%s' "$base" "$suffix"
+}
+
+migrate_option() {
+	local config="$1" option="$2" values value out newv
+
+	config_get values "$config" "$option"
+	[ -n "$values" ] || return 0
+	out=""
+	for value in $values; do
+		newv="$(map_value "$value")"
+		out="$out${out:+ }$newv"
+	done
+	uci set "network.$config.$option=$out"
+}
+
+migrate_list() {
+	local config="$1" option="$2" values value newv
+
+	config_get values "$config" "$option"
+	[ -n "$values" ] || return 0
+	uci delete "network.$config.$option" 2>/dev/null
+	for value in $values; do
+		newv="$(map_value "$value")"
+		uci add_list "network.$config.$option=$newv"
+	done
+}
+
+config_load network
+
+# detect whether any old name is present
+for section in $(uci show network | sed -n "s/^network\.\([^.]*\)=.*/\1/p" | sort -u); do
+	for option in name device ifname ports; do
+		config_get vals "$section" "$option"
+		for v in $vals; do check_value "$v"; done
+	done
+done
+
+[ "$rename_needed" -eq 1 ] || exit 0
+
+for section in $(uci show network | sed -n "s/^network\.\([^.]*\)=.*/\1/p" | sort -u); do
+	for option in name device ifname; do
+		migrate_option "$section" "$option"
+	done
+	migrate_list "$section" ports
+done
+
+uci commit network
+exit 0

@@ -8,8 +8,8 @@ xr1710g_netdev_names() {
 	for dir in /sys/class/net/*; do
 		node="$(readlink -f "$dir/of_node")" || continue
 		case "$node" in
-		*/ethernet@1fb50000/ethernet@2) name=wan ;;
-		*/ethernet@1fb50000/ethernet@4) name=lan2 ;;
+		*/ethernet@1fb50000/ethernet@2) name=wan10g0 ;;
+		*/ethernet@1fb50000/ethernet@4) name=lan10g0 ;;
 		*) continue ;;
 		esac
 

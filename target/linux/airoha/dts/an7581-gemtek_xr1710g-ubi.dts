@@ -87,3 +87,11 @@
 	function-enumerator = <4>;
 	active-low;
 };
+
+&gsw_port1 {
+	label = "lan1g1";
+};
+
+&gsw_port2 {
+	label = "lan1g2";
+};
