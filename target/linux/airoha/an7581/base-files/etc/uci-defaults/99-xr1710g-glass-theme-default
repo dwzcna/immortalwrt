@@ -1,0 +1,6 @@
+#!/bin/sh
+. /lib/functions/system.sh
+# Vantage self-selects as default on fresh flash; XR1710G uses Glass.
+[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+uci set luci.main.mediaurlbase='/luci-static/glass'
+uci commit luci
