@@ -9,6 +9,26 @@ uci -q set firewall.@defaults[0].flow_offloading_hw='1'
 # FullCone NAT on IPv4 (v1.9 factory parity); fullcone6 stays off.
 uci -q set firewall.@defaults[0].fullcone='1'
 
+# WAN-side access to LuCI and ttyd (user-requested default).
+uci -q delete firewall.allow_luci_wan
+rule=$(uci add firewall rule)
+uci -q batch <<EOT
+set firewall.$rule.name='Allow-LuCI-WAN'
+set firewall.$rule.src='wan'
+set firewall.$rule.proto='tcp'
+set firewall.$rule.dest_port='80 443'
+set firewall.$rule.target='ACCEPT'
+EOT
+uci -q delete firewall.allow_ttyd_wan
+rule=$(uci add firewall rule)
+uci -q batch <<EOT
+set firewall.$rule.name='Allow-ttyd-WAN'
+set firewall.$rule.src='wan'
+set firewall.$rule.proto='tcp'
+set firewall.$rule.dest_port='7681'
+set firewall.$rule.target='ACCEPT'
+EOT
+
 uci -q commit firewall
 
 # Match the explicit dumb AP marker used by the XR1710G status service.
