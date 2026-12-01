@@ -1,0 +1,26 @@
+diff --git a/multimedia/ffmpeg/patches/140-vf-deinterlace-v4l2m2m.patch b/multimedia/ffmpeg/patches/140-vf-deinterlace-v4l2m2m.patch
+index c2d9e4c..b685d7c 100644
+--- a/multimedia/ffmpeg/patches/140-vf-deinterlace-v4l2m2m.patch
++++ b/multimedia/ffmpeg/patches/140-vf-deinterlace-v4l2m2m.patch
+@@ -8,9 +8,20 @@ Signed-off-by: Alex Bee <knaerzche@gmail.com>
+  libavfilter/Makefile                 |    1 +
+  libavfilter/allfilters.c             |    1 +
+  libavfilter/vf_deinterlace_v4l2m2m.c | 1015 ++++++++++++++++++++++++++
+- 3 files changed, 1017 insertions(+)
++ configure                          |    1 +
++ 4 files changed, 1018 insertions(+)
+  create mode 100644 libavfilter/vf_deinterlace_v4l2m2m.c
+ 
++--- a/configure
+++++ b/configure
++@@ -3588,6 +3588,7 @@ vulkan_encode_deps="vulkan"
++ v4l2_m2m_deps="linux_videodev2_h sem_timedwait"
++ 
+++deinterlace_v4l2m2m_filter_deps="v4l2_m2m"
++ bilateral_cuda_filter_deps="ffnvcodec"
++ bilateral_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++ chromakey_cuda_filter_deps="ffnvcodec"
++
+ --- a/libavfilter/Makefile
+ +++ b/libavfilter/Makefile
+ @@ -279,6 +279,7 @@ OBJS-$(CONFIG_DEFLICKER_FILTER)
