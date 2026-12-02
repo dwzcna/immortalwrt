@@ -1,0 +1,109 @@
+#!/bin/sh
+# xr1710g-delta-apply <delta-file> <output-itb>
+#
+# Delta file format (XR1710G):
+#   key=value header lines, ended by a single line "---"
+#   remaining bytes: bsdiff (BSDIFF40) payload
+# keys: base_len base_sha256 target_sha256
+#
+# Extracts the flashed itb from /dev/fit0 (fallback: the ubi boot volume),
+# truncates to base_len, verifies base_sha256, applies bspatch, verifies
+# target_sha256. Result printed as key=value lines on stdout; exit code
+# zero only when every check passed.
+
+DELTA="$1"
+OUT="$2"
+WORK="/tmp/delta-upgrade.$$"
+mkdir -p "$WORK" || exit 1
+trap 'rm -rf "$WORK"' EXIT
+
+[ -r "$DELTA" ] || { echo "error=missing delta file"; exit 1; }
+
+# split header and payload
+HDRLEN=0
+while IFS= read -r line; do
+	HDRLEN=$((HDRLEN + ${#line} + 1))
+	[ "$line" = "---" ] && break
+	case "$line" in
+	base_len=*) BASE_LEN="${line#base_len=}" ;;
+	base_sha256=*) BASE_SHA256="${line#base_sha256=}" ;;
+	target_sha256=*) TARGET_SHA256="${line#target_sha256=}" ;;
+	esac
+done < "$DELTA"
+
+[ -n "$BASE_LEN" ] && [ -n "$BASE_SHA256" ] && [ -n "$TARGET_SHA256" ] || {
+	echo "error=bad delta header (need base_len, base_sha256, target_sha256 and --- terminator)"
+	exit 1
+}
+
+dd if="$DELTA" of="$WORK/payload.bsdiff" bs=1 skip="$HDRLEN" 2>/dev/null
+[ -s "$WORK/payload.bsdiff" ] || { echo "error=empty bsdiff payload"; exit 1; }
+
+DELTA_SHA256=$(sha256sum "$DELTA" | cut -d' ' -f1)
+
+# locate the boot volume
+SRC=""
+if [ -e /dev/fit0 ]; then
+	SRC=/dev/fit0
+else
+	# resolve the ubi volume backing the running rootfs
+	rootdisk="$(cat /sys/firmware/devicetree/base/chosen/rootdisk 2>/dev/null)"
+	for handle in /sys/class/mtd/mtd*/of_node/volumes/*/phandle; do
+		[ -e "$handle" ] || continue
+		[ "$rootdisk" = "$(cat "$handle" 2>/dev/null)" ] || continue
+		vol="${handle%/of_node/volumes/*}"
+		volnode="${handle%/phandle}"
+		volid="$(cat "$volnode/volid" 2>/dev/null)"
+		ubidev="${vol#/sys/class/mtd/}"
+		ubidev="${ubidev%%/*}"
+		mtdnum="${ubidev#mtd}"
+		if [ -n "$volid" ] && [ -e "/dev/ubi0_$volid" ]; then
+			SRC="/dev/ubi0_$volid"
+		fi
+		break
+	done
+fi
+[ -n "$SRC" ] || { echo "error=cannot locate boot volume"; exit 1; }
+
+# extract exactly base_len bytes
+dd if="$SRC" of="$WORK/base.itb" bs=4194304 count=$((BASE_LEN / 4194304)) 2>/dev/null
+rem=$((BASE_LEN % 4194304))
+if [ "$rem" -gt 0 ]; then
+	dd if="$SRC" bs=1 skip=$((BASE_LEN - rem)) count="$rem" 2>/dev/null >> "$WORK/base.itb"
+fi
+
+size=$(wc -c < "$WORK/base.itb")
+if [ "$size" != "$BASE_LEN" ]; then
+	echo "error=extraction short ($size != $BASE_LEN)"
+	exit 1
+fi
+
+EXTRACTED_SHA256=$(sha256sum "$WORK/base.itb" | cut -d' ' -f1)
+echo "extracted_sha256=$EXTRACTED_SHA256"
+echo "delta_sha256=$DELTA_SHA256"
+
+if [ "$EXTRACTED_SHA256" != "$BASE_SHA256" ]; then
+	echo "error=base mismatch: flashed firmware does not match the delta base"
+	echo "base_ok=0"
+	exit 1
+fi
+echo "base_ok=1"
+
+if ! bspatch "$WORK/base.itb" "$OUT" "$WORK/payload.bsdiff" 2>"$WORK/bspatch.err"; then
+	echo "error=bspatch failed: $(cat "$WORK/bspatch.err")"
+	exit 1
+fi
+rm -f "$WORK/base.itb"
+
+OUTPUT_SHA256=$(sha256sum "$OUT" | cut -d' ' -f1)
+echo "output_sha256=$OUTPUT_SHA256"
+
+if [ "$OUTPUT_SHA256" != "$TARGET_SHA256" ]; then
+	echo "error=output mismatch: result does not match the delta target"
+	echo "target_ok=0"
+	rm -f "$OUT"
+	exit 1
+fi
+echo "target_ok=1"
+echo "status=ok"
+exit 0
