@@ -46,7 +46,7 @@ return baseclass.extend({
 						throw new Error(fields.error || reply || _('unknown error'));
 					break;
 				}
-				if (lines[1]) progress.textContent = lines[1];
+				if (lines[1]) progress.textContent = _(lines[1]);
 				await new Promise(resolve => window.setTimeout(resolve, 2000));
 			}
 

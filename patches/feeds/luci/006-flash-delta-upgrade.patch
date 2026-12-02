@@ -2,7 +2,7 @@ diff --git a/modules/luci-base/po/zh_Hans/base.po b/modules/luci-base/po/zh_Hans
 index 2fb77cf9b5..c47e39b7e7 100644
 --- a/modules/luci-base/po/zh_Hans/base.po
 +++ b/modules/luci-base/po/zh_Hans/base.po
-@@ -16818,3 +16818,39 @@ msgstr "温度"
+@@ -16818,3 +16818,54 @@ msgstr "温度"
  
  #~ msgid "Set Static"
  #~ msgstr "设为静态"
@@ -42,6 +42,21 @@ index 2fb77cf9b5..c47e39b7e7 100644
 +
 +msgid "Upload a sysupgrade-compatible image here to replace the running firmware. Alternatively upload delta verification data and a delta patch to update the firmware."
 +msgstr "在此上传与 sysupgrade 兼容的镜像以替换当前运行的固件。也可以上传差分校验数据和差分补丁来更新固件。"
++
++msgid "Delta verification failed"
++msgstr "差分校验失败"
++
++msgid "unknown error"
++msgstr "未知错误"
++
++msgid "Extracting data..."
++msgstr "正在提取数据..."
++
++msgid "Patching data..."
++msgstr "正在修补数据..."
++
++msgid "Verifying..."
++msgstr "正在校验..."
 diff --git a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 index 7133e1b83d..3a4d207b0d 100644
 --- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
