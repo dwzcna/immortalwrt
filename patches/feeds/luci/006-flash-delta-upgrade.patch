@@ -43,7 +43,7 @@ index 2fb77cf9b5..c47e39b7e7 100644
 +msgid "Upload a sysupgrade-compatible image here to replace the running firmware. Alternatively upload delta verification data and a delta patch to update the firmware."
 +msgstr "在此上传与 sysupgrade 兼容的镜像以替换当前运行的固件。也可以上传差分校验数据和差分补丁来更新固件。"
 diff --git a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
-index 7133e1b83d..00b1da6808 100644
+index 7133e1b83d..3942ee43b1 100644
 --- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 +++ b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 @@ -191,21 +191,23 @@ return view.extend({
@@ -81,10 +81,12 @@ index 7133e1b83d..00b1da6808 100644
  				/* sysupgrade opts table  [0]:checkbox element [1]:check condition [2]:args to pass */
  				const opts = {
  				    keep : [ E('input', { type: 'checkbox' }), false, '-n' ],
-@@ -310,8 +312,87 @@ return view.extend({
+@@ -308,10 +310,89 @@ return view.extend({
+ 				});
+ 
  				ui.showModal(_('Flash image?'), body);
- 			}, this, ev.target))
- 			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
++			}, this))
++			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
 +			.finally(L.bind(function(btn, resetlabel) {
 +				btn.firstChild.data = resetlabel;
 +			}, this, btn, resetlabel));
@@ -162,8 +164,8 @@ index 7133e1b83d..00b1da6808 100644
 +					}) }, [ _('Confirm verification') ])
 +				]));
 +				ui.showModal(_('Delta upgrade'), body);
-+			}, this, ev.target))
-+			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
+ 			}, this, ev.target))
+ 			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
  			.finally(L.bind(function(btn) {
 -				btn.firstChild.data = _('Flash image...');
 +				btn.firstChild.data = _('Validate delta...');
