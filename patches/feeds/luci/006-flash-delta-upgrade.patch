@@ -137,3 +137,18 @@ index 7133e1b83d..060beda237 100644
  		}
  
  
+diff --git a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
+index ce8437fbbd..c6afa2226f 100644
+--- a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
++++ b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
+@@ -202,7 +202,9 @@
+ 				"/sbin/sysupgrade --test /tmp/firmware.bin": [ "exec" ],
+ 				"/sbin/sysupgrade /tmp/firmware.bin": [ "exec" ],
+ 				"/tmp/backup.tar.gz": [ "write" ],
+-				"/tmp/firmware.bin": [ "write" ]
++				"/tmp/firmware.bin": [ "write" ],
++				"/tmp/firmware.delta": [ "write" ],
++				"/usr/sbin/xr1710g-delta-apply *": [ "exec" ]
+ 			},
+ 			"ubus": {
+ 				"file": [ "exec", "remove", "write" ],
