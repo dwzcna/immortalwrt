@@ -1,5 +1,5 @@
 diff --git a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
-index 7133e1b83d..060beda237 100644
+index 7133e1b83d..00b1da6808 100644
 --- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 +++ b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 @@ -191,21 +191,23 @@ return view.extend({
@@ -37,7 +37,7 @@ index 7133e1b83d..060beda237 100644
  				/* sysupgrade opts table  [0]:checkbox element [1]:check condition [2]:args to pass */
  				const opts = {
  				    keep : [ E('input', { type: 'checkbox' }), false, '-n' ],
-@@ -310,8 +312,77 @@ return view.extend({
+@@ -310,8 +312,87 @@ return view.extend({
  				ui.showModal(_('Flash image?'), body);
  			}, this, ev.target))
  			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
@@ -51,11 +51,21 @@ index 7133e1b83d..060beda237 100644
 +			.then(L.bind(function(btn, reply) {
 +				btn.firstChild.data = _('Verifying delta…');
 +
++				const cmdline = E('div', { 'style': 'margin-top:0.5em;font-family:monospace;font-size:0.9em;word-break:break-all' });
++
 +				ui.showModal(_('Verifying delta…'), [
-+					E('span', { 'class': 'spinning' }, _('Extracting the flashed firmware and applying the delta patch. This can take a few minutes.'))
++					E('span', { 'class': 'spinning' }, _('Extracting the flashed firmware and applying the delta patch. This can take a few minutes.')),
++					cmdline
 +				]);
 +
-+				return fs.exec('/usr/sbin/xr1710g-delta-apply', [ '/tmp/firmware.delta', '/tmp/firmware.bin' ]);
++				const apply = fs.exec('/usr/sbin/xr1710g-delta-apply', [ '/tmp/firmware.delta', '/tmp/firmware.bin' ]);
++				const timer = window.setInterval(function() {
++					fs.read('/tmp/firmware.delta.progress').then(function(cmd) {
++						cmdline.textContent = cmd.trim();
++					}).catch(function() {});
++				}, 2000);
++
++				return apply.finally(function() { window.clearInterval(timer); });
 +			}, this, ev.target))
 +			.then(L.bind(function(btn, res) {
 +				const kv = {},
@@ -116,7 +126,7 @@ index 7133e1b83d..060beda237 100644
  			}, this, ev.target));
  	},
  
-@@ -436,7 +507,7 @@ return view.extend({
+@@ -436,7 +517,7 @@ return view.extend({
  
  		o = s.option(form.SectionValue, 'actions', form.NamedSection, 'actions', 'actions', _('Flash new firmware image'),
  			has_sysupgrade
@@ -125,7 +135,7 @@ index 7133e1b83d..060beda237 100644
  				: _('Sorry, there is no sysupgrade support present; a new firmware image must be flashed manually. Please refer to the wiki for device specific install instructions.'));
  
  		ss = o.subsection;
-@@ -446,6 +517,11 @@ return view.extend({
+@@ -446,6 +527,11 @@ return view.extend({
  			o.inputstyle = 'action important';
  			o.inputtitle = _('Flash image...');
  			o.onclick = L.bind(this.handleSysupgrade, this, storage_size, has_rootfs_data);
@@ -138,10 +148,18 @@ index 7133e1b83d..060beda237 100644
  
  
 diff --git a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
-index ce8437fbbd..c6afa2226f 100644
+index ce8437fbbd..3884baf525 100644
 --- a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
 +++ b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
-@@ -202,7 +202,9 @@
+@@ -176,6 +176,7 @@
+ 				"/proc/mtd": [ "read" ],
+ 				"/proc/partitions": [ "read" ],
+ 				"/proc/sys/kernel/hostname": [ "read" ],
++				"/tmp/firmware.delta.progress": [ "read" ],
+ 				"/sbin/sysupgrade --list-backup": [ "exec" ]
+ 			},
+ 			"ubus": {
+@@ -202,7 +203,9 @@
  				"/sbin/sysupgrade --test /tmp/firmware.bin": [ "exec" ],
  				"/sbin/sysupgrade /tmp/firmware.bin": [ "exec" ],
  				"/tmp/backup.tar.gz": [ "write" ],
