@@ -6,16 +6,73 @@
 #   remaining bytes: bsdiff (BSDIFF40) payload
 # keys: base_len base_sha256 target_sha256
 #
-# Extracts the flashed itb from /dev/fit0 (fallback: the ubi boot volume),
+# Extracts the flashed itb from the UBI boot volume,
 # truncates to base_len, verifies base_sha256, applies bspatch, verifies
 # target_sha256. Result printed as key=value lines on stdout; exit code
 # zero only when every check passed.
 
+# LuCI's file.exec has a short deadline. Detach the verifier with its own
+# input and output; only publish the verified image when this job is confirmed.
+job_command() {
+	local state=/tmp/xr1710g-delta job
+	umask 077
+	mkdir -p "$state" || exit 1
+	exec 9>"$state/lock" || exit 1
+
+	if [ "$1" = "--start" ]; then
+		[ "${#2}" -eq 64 ] || { echo "Missing upload SHA256" >&2; exit 1; }
+		case "$2" in *[!0-9a-f]*) echo "Invalid upload SHA256" >&2; exit 1;; esac
+		flock -n 9 || { echo "Delta verification already running" >&2; exit 1; }
+		[ -f /tmp/firmware.delta ] || { echo "Missing delta upload" >&2; exit 1; }
+		rm -rf "$state"/job.*
+		job=$(mktemp -d "$state/job.XXXXXX") || exit 1
+		mv /tmp/firmware.delta "$job/input" || exit 1
+		(
+			# Inherit the lock until the result is ready. Redirect all RPC
+			# descriptors so file.exec sees EOF as soon as the launcher exits.
+			if TMPDIR="$job" "$0" "$job/input" "$job/image" "$2" > "$job/result" 2>&1; then
+				mv "$job/image" "$job/verified" || exit 1
+			else
+				rm -f "$job/image"
+			fi
+			rm -f "$job/input"
+			mv "$job/result" "$job/done"
+		) </dev/null >/dev/null 2>&1 &
+		echo "${job##*/}"
+		return
+	fi
+
+	case "$2" in
+		job.??????) case "${2#job.}" in *[!a-zA-Z0-9]*) exit 1;; esac ;;
+		*) exit 1 ;;
+	esac
+	job="$state/$2"
+	[ -d "$job" ] || { echo "Delta job expired" >&2; exit 1; }
+	if ! flock -n 9; then
+		[ "$1" = "--poll" ] || { echo "Delta verifier busy" >&2; exit 1; }
+		echo "status=running"
+		[ ! -s "$job/firmware.delta.progress" ] || cat "$job/firmware.delta.progress"
+		return 0
+	fi
+	case "$1" in
+		--poll)
+			[ -f "$job/done" ] || { echo "Delta verifier interrupted" >&2; exit 1; }
+			cat "$job/done" ;;
+		--discard) rm -rf "$job" ;;
+		--stage)
+			[ -f "$job/done" ] && mv "$job/verified" /tmp/firmware.bin || exit 1
+			rm -rf "$job" ;;
+	esac
+}
+
+case "$1" in
+	--start|--poll|--stage|--discard) job_command "$@"; exit $? ;;
+esac
+
 DELTA="$1"
 OUT="$2"
-WORK="/tmp/delta-upgrade.$$"
-PROGRESS="/tmp/firmware.delta.progress"
-mkdir -p "$WORK" || exit 1
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/delta-upgrade.XXXXXX") || exit 1
+PROGRESS="${TMPDIR:-/tmp}/firmware.delta.progress"
 trap 'rm -rf "$WORK" "$PROGRESS"' EXIT
 
 progress() {
@@ -41,10 +98,11 @@ done < "$DELTA"
 	exit 1
 }
 
-dd if="$DELTA" of="$WORK/payload.bsdiff" bs=1 skip="$HDRLEN" 2>/dev/null
+tail -c "+$((HDRLEN + 1))" "$DELTA" > "$WORK/payload.bsdiff" || exit 1
 [ -s "$WORK/payload.bsdiff" ] || { echo "error=empty bsdiff payload"; exit 1; }
 
 DELTA_SHA256=$(sha256sum "$DELTA" | cut -d' ' -f1)
+[ -z "$3" ] || [ "$3" = "$DELTA_SHA256" ] || { echo "error=delta upload changed"; exit 1; }
 
 # locate the boot volume: the ubi volume starting with the FIT magic
 # (d00dfeed). fit0 cannot be used: fitblk exposes a smaller size than
@@ -103,5 +161,6 @@ if [ "$OUTPUT_SHA256" != "$TARGET_SHA256" ]; then
 	exit 1
 fi
 echo "target_ok=1"
+echo "output_size=$(wc -c < "$OUT")"
 echo "status=ok"
 exit 0

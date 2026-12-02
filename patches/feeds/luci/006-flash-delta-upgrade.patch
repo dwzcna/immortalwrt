@@ -43,7 +43,7 @@ index 2fb77cf9b5..c47e39b7e7 100644
 +msgid "Upload a sysupgrade-compatible image here to replace the running firmware. Alternatively upload delta verification data and a delta patch to update the firmware."
 +msgstr "在此上传与 sysupgrade 兼容的镜像以替换当前运行的固件。也可以上传差分校验数据和差分补丁来更新固件。"
 diff --git a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
-index 7133e1b83d..3942ee43b1 100644
+index 7133e1b83d..3a4d207b0d 100644
 --- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 +++ b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 @@ -191,21 +191,23 @@ return view.extend({
@@ -81,98 +81,31 @@ index 7133e1b83d..3942ee43b1 100644
  				/* sysupgrade opts table  [0]:checkbox element [1]:check condition [2]:args to pass */
  				const opts = {
  				    keep : [ E('input', { type: 'checkbox' }), false, '-n' ],
-@@ -308,10 +310,89 @@ return view.extend({
+@@ -308,11 +310,18 @@ return view.extend({
  				});
  
  				ui.showModal(_('Flash image?'), body);
+-			}, this, ev.target))
+-			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
+-			.finally(L.bind(function(btn) {
+-				btn.firstChild.data = _('Flash image...');
+-			}, this, ev.target));
 +			}, this))
-+			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
++			.catch(function(e) {
++				ui.hideModal();
++				ui.addNotification(null, E('p', e.message));
++			})
 +			.finally(L.bind(function(btn, resetlabel) {
 +				btn.firstChild.data = resetlabel;
 +			}, this, btn, resetlabel));
 +	},
 +
 +	handleDeltaUpgrade(storage_size, has_rootfs_data, ev) {
-+		return ui.uploadFile('/tmp/firmware.delta', ev.target.firstChild)
-+			.then(L.bind(function(btn, reply) {
-+				btn.firstChild.data = _('Verifying delta…');
-+
-+				const cmdline = E('div', { 'style': 'margin-top:0.5em;font-family:monospace;font-size:0.9em;word-break:break-all' });
-+
-+				ui.showModal(_('Verifying delta…'), [
-+					E('span', { 'class': 'spinning' }, _('Extracting the flashed firmware and applying the delta patch. This can take a few minutes.')),
-+					cmdline
-+				]);
-+
-+				const apply = fs.exec('/usr/sbin/xr1710g-delta-apply', [ '/tmp/firmware.delta', '/tmp/firmware.bin' ]);
-+				const timer = window.setInterval(function() {
-+					fs.read('/tmp/firmware.delta.progress').then(function(cmd) {
-+						cmdline.textContent = cmd.trim();
-+					}).catch(function() {});
-+				}, 2000);
-+
-+				return apply.finally(function() { window.clearInterval(timer); });
-+			}, this, ev.target))
-+			.then(L.bind(function(btn, res) {
-+				const kv = {},
-+				    errlines = [];
-+
-+				(res.stdout || '').trim().split(/\n/).forEach(function(ln) {
-+					const m = ln.match(/^([a-z_0-9]+)=(.*)$/);
-+					if (m)
-+						kv[m[1]] = m[2];
-+					if (ln.indexOf('error=') == 0)
-+						errlines.push(ln.substring(6));
-+				});
-+
-+				const body = [];
-+
-+				body.push(E('p', _('The delta patch was applied. Compare the checksums below: the extracted firmware must match the delta base, and the output must match the delta target.')));
-+				body.push(E('ul', {}, [
-+					kv.extracted_sha256 ? E('li', {}, '%s: %s'.format(_('Extracted SHA256'), kv.extracted_sha256)) : '',
-+					kv.delta_sha256 ? E('li', {}, '%s: %s'.format(_('Delta SHA256'), kv.delta_sha256)) : '',
-+					kv.output_sha256 ? E('li', {}, '%s: %s'.format(_('Output SHA256'), kv.output_sha256)) : ''
-+				]));
-+
-+				if (res.code != 0 || kv.status != 'ok') {
-+					body.push(E('p', { 'class': 'alert-message danger' }, [
-+						_('Delta verification failed, no firmware image was written:'),
-+						E('br'), E('br'),
-+						errlines.length ? errlines.join(' ') : (res.stderr || _('unknown error'))
-+					]));
-+					body.push(E('div', { 'class': 'right' }, [
-+						E('button', { 'class': 'btn', 'click': ui.createHandlerFn(this, function(ev) {
-+							return fs.remove('/tmp/firmware.delta').finally(ui.hideModal);
-+						}) }, [ _('Dismiss') ])
-+					]));
-+					ui.showModal(_('Delta upgrade'), body);
-+					return;
-+				}
-+
-+				body.push(E('p', _('All checksums verified. Press "Confirm verification" to proceed to the firmware flash dialog.')));
-+				body.push(E('div', { 'class': 'right' }, [
-+					E('button', { 'class': 'btn', 'click': ui.createHandlerFn(this, function(ev) {
-+						return fs.remove('/tmp/firmware.delta').finally(ui.hideModal);
-+					}) }, [ _('Cancel') ]),
-+					' ',
-+					E('button', { 'class': 'btn cbi-button-action important', 'click': ui.createHandlerFn(this, function(ev) {
-+						ui.hideModal();
-+						fs.remove('/tmp/firmware.delta');
-+						return this.validateAndFlash(storage_size, has_rootfs_data, btn, _('Validate delta...'), {
-+							size: null, checksum: null, sha256sum: kv.output_sha256
-+						});
-+					}) }, [ _('Confirm verification') ])
-+				]));
-+				ui.showModal(_('Delta upgrade'), body);
- 			}, this, ev.target))
- 			.catch(function(e) { ui.addNotification(null, E('p', e.message)) })
- 			.finally(L.bind(function(btn) {
--				btn.firstChild.data = _('Flash image...');
-+				btn.firstChild.data = _('Validate delta...');
- 			}, this, ev.target));
++		return L.require('xr1710g.delta').then(delta => delta.verify(this, storage_size, has_rootfs_data, ev));
  	},
  
-@@ -436,7 +517,7 @@ return view.extend({
+ 	handleSysupgradeConfirm(btn, opts, ev) {
+@@ -436,7 +445,7 @@ return view.extend({
  
  		o = s.option(form.SectionValue, 'actions', form.NamedSection, 'actions', 'actions', _('Flash new firmware image'),
  			has_sysupgrade
@@ -181,7 +114,7 @@ index 7133e1b83d..3942ee43b1 100644
  				: _('Sorry, there is no sysupgrade support present; a new firmware image must be flashed manually. Please refer to the wiki for device specific install instructions.'));
  
  		ss = o.subsection;
-@@ -446,6 +527,11 @@ return view.extend({
+@@ -446,6 +455,11 @@ return view.extend({
  			o.inputstyle = 'action important';
  			o.inputtitle = _('Flash image...');
  			o.onclick = L.bind(this.handleSysupgrade, this, storage_size, has_rootfs_data);
@@ -194,25 +127,20 @@ index 7133e1b83d..3942ee43b1 100644
  
  
 diff --git a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
-index ce8437fbbd..3884baf525 100644
+index ce8437fbbd..6202a13731 100644
 --- a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
 +++ b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
-@@ -176,6 +176,7 @@
- 				"/proc/mtd": [ "read" ],
- 				"/proc/partitions": [ "read" ],
- 				"/proc/sys/kernel/hostname": [ "read" ],
-+				"/tmp/firmware.delta.progress": [ "read" ],
- 				"/sbin/sysupgrade --list-backup": [ "exec" ]
- 			},
- 			"ubus": {
-@@ -202,7 +203,9 @@
+@@ -202,7 +202,12 @@
  				"/sbin/sysupgrade --test /tmp/firmware.bin": [ "exec" ],
  				"/sbin/sysupgrade /tmp/firmware.bin": [ "exec" ],
  				"/tmp/backup.tar.gz": [ "write" ],
 -				"/tmp/firmware.bin": [ "write" ]
 +				"/tmp/firmware.bin": [ "write" ],
 +				"/tmp/firmware.delta": [ "write" ],
-+				"/usr/sbin/xr1710g-delta-apply *": [ "exec" ]
++				"/usr/sbin/xr1710g-delta-apply --start *": [ "exec" ],
++				"/usr/sbin/xr1710g-delta-apply --poll job.??????": [ "exec" ],
++				"/usr/sbin/xr1710g-delta-apply --discard job.??????": [ "exec" ],
++				"/usr/sbin/xr1710g-delta-apply --stage job.??????": [ "exec" ]
  			},
  			"ubus": {
  				"file": [ "exec", "remove", "write" ],
