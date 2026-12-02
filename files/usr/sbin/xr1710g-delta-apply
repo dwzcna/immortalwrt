@@ -46,28 +46,19 @@ dd if="$DELTA" of="$WORK/payload.bsdiff" bs=1 skip="$HDRLEN" 2>/dev/null
 
 DELTA_SHA256=$(sha256sum "$DELTA" | cut -d' ' -f1)
 
-# locate the boot volume
+# locate the boot volume: the ubi volume starting with the FIT magic
+# (d00dfeed). fit0 cannot be used: fitblk exposes a smaller size than
+# the full itb, so extraction from fit0 always comes up short.
+printf '\320\015\376\355' > "$WORK/fdtmagic"
 SRC=""
-if [ -e /dev/fit0 ]; then
-	SRC=/dev/fit0
-else
-	# resolve the ubi volume backing the running rootfs
-	rootdisk="$(cat /sys/firmware/devicetree/base/chosen/rootdisk 2>/dev/null)"
-	for handle in /sys/class/mtd/mtd*/of_node/volumes/*/phandle; do
-		[ -e "$handle" ] || continue
-		[ "$rootdisk" = "$(cat "$handle" 2>/dev/null)" ] || continue
-		vol="${handle%/of_node/volumes/*}"
-		volnode="${handle%/phandle}"
-		volid="$(cat "$volnode/volid" 2>/dev/null)"
-		ubidev="${vol#/sys/class/mtd/}"
-		ubidev="${ubidev%%/*}"
-		mtdnum="${ubidev#mtd}"
-		if [ -n "$volid" ] && [ -e "/dev/ubi0_$volid" ]; then
-			SRC="/dev/ubi0_$volid"
-		fi
+for v in /dev/ubi0_*; do
+	[ -e "$v" ] || continue
+	dd if="$v" bs=4 count=1 of="$WORK/magictest" 2>/dev/null
+	if cmp -s "$WORK/magictest" "$WORK/fdtmagic"; then
+		SRC="$v"
 		break
-	done
-fi
+	fi
+done
 [ -n "$SRC" ] || { echo "error=cannot locate boot volume"; exit 1; }
 
 # extract exactly base_len bytes: read whole 4M blocks (ceiling), then
