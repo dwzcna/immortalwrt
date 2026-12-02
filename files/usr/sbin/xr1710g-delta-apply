@@ -14,8 +14,13 @@
 DELTA="$1"
 OUT="$2"
 WORK="/tmp/delta-upgrade.$$"
+PROGRESS="/tmp/firmware.delta.progress"
 mkdir -p "$WORK" || exit 1
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK" "$PROGRESS"' EXIT
+
+progress() {
+	echo "$1" > "$PROGRESS"
+}
 
 [ -r "$DELTA" ] || { echo "error=missing delta file"; exit 1; }
 
@@ -65,12 +70,11 @@ else
 fi
 [ -n "$SRC" ] || { echo "error=cannot locate boot volume"; exit 1; }
 
-# extract exactly base_len bytes
-dd if="$SRC" of="$WORK/base.itb" bs=4194304 count=$((BASE_LEN / 4194304)) 2>/dev/null
-rem=$((BASE_LEN % 4194304))
-if [ "$rem" -gt 0 ]; then
-	dd if="$SRC" bs=1 skip=$((BASE_LEN - rem)) count="$rem" 2>/dev/null >> "$WORK/base.itb"
-fi
+# extract exactly base_len bytes: read whole 4M blocks (ceiling), then
+# trim the tail with head -c (busybox FANCY_HEAD); bs=1 is far too slow
+progress "Extracting data..."
+chunks=$(( (BASE_LEN + 4194303) / 4194304 ))
+dd if="$SRC" bs=4194304 count="$chunks" 2>/dev/null | head -c "$BASE_LEN" > "$WORK/base.itb"
 
 size=$(wc -c < "$WORK/base.itb")
 if [ "$size" != "$BASE_LEN" ]; then
@@ -78,6 +82,7 @@ if [ "$size" != "$BASE_LEN" ]; then
 	exit 1
 fi
 
+progress "Verifying..."
 EXTRACTED_SHA256=$(sha256sum "$WORK/base.itb" | cut -d' ' -f1)
 echo "extracted_sha256=$EXTRACTED_SHA256"
 echo "delta_sha256=$DELTA_SHA256"
@@ -89,12 +94,14 @@ if [ "$EXTRACTED_SHA256" != "$BASE_SHA256" ]; then
 fi
 echo "base_ok=1"
 
+progress "Patching data..."
 if ! bspatch "$WORK/base.itb" "$OUT" "$WORK/payload.bsdiff" 2>"$WORK/bspatch.err"; then
 	echo "error=bspatch failed: $(cat "$WORK/bspatch.err")"
 	exit 1
 fi
 rm -f "$WORK/base.itb"
 
+progress "Verifying..."
 OUTPUT_SHA256=$(sha256sum "$OUT" | cut -d' ' -f1)
 echo "output_sha256=$OUTPUT_SHA256"
 
