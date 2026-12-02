@@ -1,3 +1,47 @@
+diff --git a/modules/luci-base/po/zh_Hans/base.po b/modules/luci-base/po/zh_Hans/base.po
+index 2fb77cf9b5..c47e39b7e7 100644
+--- a/modules/luci-base/po/zh_Hans/base.po
++++ b/modules/luci-base/po/zh_Hans/base.po
+@@ -16818,3 +16818,39 @@ msgstr "温度"
+ 
+ #~ msgid "Set Static"
+ #~ msgstr "设为静态"
++
++msgid "Delta upgrade"
++msgstr "差分升级"
++
++msgid "Validate delta..."
++msgstr "校验差分..."
++
++msgid "Verifying delta…"
++msgstr "正在校验差分…"
++
++msgid "Extracting the flashed firmware and applying the delta patch. This can take a few minutes."
++msgstr "正在提取已刷入的固件并应用差分补丁，可能需要几分钟。"
++
++msgid "The delta patch was applied. Compare the checksums below: the extracted firmware must match the delta base, and the output must match the delta target."
++msgstr "差分补丁已应用。请核对下列校验值：提取的固件必须与差分基座一致，输出必须与差分目标一致。"
++
++msgid "Extracted SHA256"
++msgstr "提取固件 SHA256"
++
++msgid "Delta SHA256"
++msgstr "差分包 SHA256"
++
++msgid "Output SHA256"
++msgstr "输出固件 SHA256"
++
++msgid "Delta verification failed, no firmware image was written:"
++msgstr "差分校验失败，未写入固件："
++
++msgid "All checksums verified. Press \"Confirm verification\" to proceed to the firmware flash dialog."
++msgstr "全部校验通过。点击\"确认校验\"进入固件刷写对话框。"
++
++msgid "Confirm verification"
++msgstr "确认校验"
++
++msgid "Upload a sysupgrade-compatible image here to replace the running firmware. Alternatively upload delta verification data and a delta patch to update the firmware."
++msgstr "在此上传与 sysupgrade 兼容的镜像以替换当前运行的固件。也可以上传差分校验数据和差分补丁来更新固件。"
 diff --git a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
 index 7133e1b83d..00b1da6808 100644
 --- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
