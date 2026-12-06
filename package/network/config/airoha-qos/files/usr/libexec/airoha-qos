@@ -61,7 +61,55 @@ failed() {
 	exit 1
 }
 
+apply_feature() (
+	candidate=$1
+	active=/etc/airoha-qos/feature-library.json
+	case "$candidate" in /etc/airoha-qos/feature.*) ;; *) exit 1;; esac
+	ticket=${candidate##*.}
+	case "$ticket" in ''|*[!0-9a-f]*) exit 1;; esac
+	[ "${#ticket}" -eq 32 ] && [ -f "$candidate" ] || exit 1
+	if [ ! -f "$state/device" ] && [ ! -f "$state/audit" ]; then
+		mv -f "$candidate" "$active"
+		exit
+	fi
+	[ -w "$proc/rules" ] || exit 1
+	work=$(mktemp -d "$state/feature-plan.XXXXXX")
+	backup="$candidate.previous"
+	staged=0 published=0
+	cleanup_feature() {
+		if [ "$staged" = 1 ]; then
+			printf 'abort\n' > "$proc/rules" || :
+			if [ "$published" = 1 ]; then
+				if [ -f "$backup" ]; then mv -f "$backup" "$active"; else rm -f "$active"; fi
+			fi
+		fi
+		rm -f "$backup" "$work/config" "$work/nft" "$work/rate" "$work/rules"
+		rmdir "$work"
+	}
+	trap cleanup_feature EXIT
+	trap 'exit 1' HUP INT TERM
+	mode=audit
+	[ ! -f "$state/device" ] || mode=shaping
+	ucode /usr/share/airoha-qos/plan.uc "$work" "$mode" "$candidate"
+	[ ! -f "$active" ] || ln "$active" "$backup"
+	staged=1
+	while IFS= read -r rule; do
+		[ "$rule" != commit ] || break
+		printf '%s\n' "$rule" > "$proc/rules"
+	done < "$work/rules"
+	[ "${rule:-}" = commit ]
+	mv -f "$candidate" "$active"
+	published=1
+	printf 'commit\n' > "$proc/rules"
+	staged=0
+)
+
 case "${1:-}" in
+	apply-feature)
+		[ "$#" -eq 2 ] || exit 1
+		apply_feature "$2"
+		exit
+		;;
 	stop)
 		restore
 		exit

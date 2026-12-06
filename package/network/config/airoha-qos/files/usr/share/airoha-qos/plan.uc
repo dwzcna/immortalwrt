@@ -6,7 +6,10 @@ import { writefile, readfile } from 'fs';
 const config = cursor();
 const global = config.get_all('airoha_qos', 'global') || {};
 const output = ARGV[0];
-let domains = [], signatures = [], nft = [];
+let domains = [], signatures = [], port_rules = [], nft = [];
+const seen_domains = {}, seen_ports = {}, app_ids = {};
+let preferred_port_rules = 0;
+const max_domains = 4096, max_signatures = 512, max_apps = 1024, max_rule_bytes = 262144;
 
 function integer(value, minimum, maximum, name) {
 	let text = '' + value;
@@ -42,13 +45,43 @@ function port_range(value) {
 	return [ first, last ];
 }
 
-function add_domain(id, name, value, cos, blocked, group) {
-	push(domains, `${blocked ? 'bdom' : 'dom ' + cos} ${id} ${name} ${domain(value)} ${group}`);
+function domain_rule(id, name, host, cos, blocked, group) {
+	return `${blocked ? 'bdom' : 'dom ' + cos} ${id} ${name} ${host} ${group}`;
 }
 
-function add_port(id, name, value, protocol, cos, blocked, group) {
-	let ports = port_range(value);
-	push(signatures, `${blocked ? 'bsig' : 'sig ' + cos} ${id} ${name} ${protocol} ${ports[0]} ${ports[1]} 0 65535 - - ${group}`);
+function add_domain(id, name, value, cos, blocked, group) {
+	const host = domain(value);
+	seen_domains[host] = true;
+	app_ids[id] = true;
+	push(domains, domain_rule(id, name, host, cos, blocked, group));
+}
+
+function signature_rule(id, name, proto, low, high, bytes, literal, cos, blocked, group) {
+	return `${blocked ? 'bsig' : 'sig ' + cos} ${id} ${name} ${proto} ${low} ${high} 0 65535 ${bytes} ${literal} ${group}`;
+}
+
+function add_port(id, name, value, proto, cos, override, group) {
+	const [ low, high ] = port_range(value);
+	const key = `${proto}:${low}:${high}`;
+	// Identical port checks already use the first matching legacy entry.
+	if (seen_ports[key])
+		return;
+	seen_ports[key] = true;
+	app_ids[id] = true;
+	push(port_rules, signature_rule(id, name, proto, low, high, '-', '-', cos, override?.block == '1', group));
+	// Keep existing port precedence for user overrides.
+	if (override)
+		preferred_port_rules = length(port_rules);
+}
+
+function validate_feature_signature(sig) {
+	const proto = integer(sig.proto, 6, 17, 'signature protocol');
+	const low = integer(sig.low, 0, 65535, 'signature port');
+	const high = integer(sig.high, low, 65535, 'signature port');
+	if ((proto != 6 && proto != 17) || !match(sig.bytes, /^(-|[a-f0-9]{1,3}:[a-f0-9]{2}(,[a-f0-9]{1,3}:[a-f0-9]{2}){0,7})$/) ||
+	    !match(sig.literal, /^(-|([a-f0-9]{2}){1,48})$/) || (!high && sig.bytes == '-' && sig.literal == '-'))
+		die('Invalid feature signature\n');
+	return [ proto, low, high ];
 }
 
 const default_cos = queue(global.default_cos ?? 2);
@@ -79,17 +112,17 @@ config.foreach('airoha_qos', 'application', (s) => {
 	overrides[token(s.app_id, 'application ID')] = s;
 });
 
-const catalog_data = readfile('/usr/share/airoha-qos/app_signatures.json');
-if (inspect && global.catalog != '0' && catalog_data) {
-	let catalog = json(catalog_data);
-	let categories = {};
-	const groups = {
-		mobile_game: 1, pc_game: 2, voice_meeting: 3, remote_desk: 4, education: 5,
-		im_chat: 6, video_live: 7, finance: 8, download_bulk: 9, custom: 10
-	};
-	for (let category in catalog.categories)
+const groups = {
+	mobile_game: 1, pc_game: 2, voice_meeting: 3, remote_desk: 4, education: 5,
+	im_chat: 6, video_live: 7, finance: 8, download_bulk: 9, custom: 10
+};
+const use_catalog = inspect && global.catalog != '0';
+const categories = {};
+if (use_catalog) {
+	const catalog = json(readfile('/usr/share/airoha-qos/app_signatures.json') || '{}');
+	for (let category in catalog.categories || [])
 		categories[category.id] = category.default_cos;
-	for (let app in catalog.apps) {
+	for (let app in catalog.apps || []) {
 		let override = overrides[app.id];
 		let cos = classify ? queue(override?.cos ?? categories[app.cat] ?? default_cos) : 255;
 		let id = token('' + app.id, 'catalogue ID');
@@ -99,9 +132,9 @@ if (inspect && global.catalog != '0' && catalog_data) {
 		for (let host in app.domains || [])
 			add_domain(id, name, host, cos, override?.block == '1', group);
 		for (let port in app.tcp || [])
-			add_port(id, name, port, 6, cos, override?.block == '1', group);
+			add_port(id, name, port, 6, cos, override, group);
 		for (let port in app.udp || [])
-			add_port(id, name, port, 17, cos, override?.block == '1', group);
+			add_port(id, name, port, 17, cos, override, group);
 	}
 }
 
@@ -110,6 +143,71 @@ config.foreach('airoha_qos', 'domain', (s) => {
 		add_domain(token(s['.name'], 'rule ID'), 'custom', s.domain,
 			classify ? queue(s.cos ?? 2) : 255, classify && s.block == '1', 28);
 });
+
+function read_feature() {
+	if (ARGV[2])
+		return json(readfile(ARGV[2]));
+	try {
+		const saved = json(readfile('/etc/airoha-qos/feature-library.json') || 'null');
+		if (saved && type(saved.apps) == 'array')
+			return saved;
+	} catch (e) {
+		// A damaged persistent file can fall back to the packaged library.
+	}
+	return json(readfile('/usr/share/airoha-qos/openappfilter-default.json') || '{}');
+}
+
+if (use_catalog) {
+	const feature = read_feature();
+	let used_bytes = length('begin\n\ncommit\n') + length(join('\n', [ ...domains, ...port_rules ]));
+	let app_count = length(keys(app_ids));
+	for (let app in feature.apps || []) {
+		const id = token(app.id, 'feature application ID');
+		if (app_count >= max_apps && !app_ids[id])
+			break;
+		const override = overrides[id];
+		const blocked = override?.block == '1';
+		const cos = classify ? queue(override?.cos ?? categories[app.cat] ?? default_cos) : 255;
+		const group = groups[app.cat] || 31;
+		let added = false;
+		for (let value in app.domains || []) {
+			const host = domain(value);
+			if (seen_domains[host] || length(domains) >= max_domains)
+				continue;
+			const rule = domain_rule(id, id, host, cos, blocked, group);
+			if (used_bytes + length(rule) + 1 > max_rule_bytes)
+				continue;
+			seen_domains[host] = true;
+			push(domains, rule);
+			used_bytes += length(rule) + 1;
+			added = true;
+		}
+		for (let sig in app.signatures || []) {
+			if (length(signatures) + length(port_rules) >= max_signatures)
+				break;
+			const [ proto, low, high ] = validate_feature_signature(sig);
+			const port_only = sig.bytes == '-' && sig.literal == '-';
+			const key = `${proto}:${low}:${high}`;
+			if (port_only && seen_ports[key])
+				continue;
+			const rule = signature_rule(id, id, proto, low, high, sig.bytes, sig.literal, cos, blocked, group);
+			if (used_bytes + length(rule) + 1 > max_rule_bytes)
+				continue;
+			if (port_only) {
+				seen_ports[key] = true;
+				push(port_rules, rule);
+			} else {
+				push(signatures, rule);
+			}
+			used_bytes += length(rule) + 1;
+			added = true;
+		}
+		if (added && !app_ids[id]) {
+			app_ids[id] = true;
+			app_count++;
+		}
+	}
+}
 
 function manual_rule(expression, cos) {
 	let mark = 0x98000000 | (cos << 24);
@@ -158,10 +256,11 @@ config.foreach('airoha_qos', 'port', (s) => {
 	manual_rule(`meta l4proto ${s.protocol} ct original proto-dst ${range}`, queue(s.cos ?? 2));
 });
 
-if (length(domains) > 4096 || length(signatures) > 512)
+if (length(domains) > max_domains || length(signatures) + length(port_rules) > max_signatures)
 	die('DPI rule capacity exceeded\n');
-const rules = 'begin\n' + join('\n', [ ...domains, ...signatures ]) + '\ncommit\n';
-if (length(rules) > 262144)
+const rules = 'begin\n' + join('\n', [ ...domains, ...slice(port_rules, 0, preferred_port_rules),
+	...signatures, ...slice(port_rules, preferred_port_rules) ]) + '\ncommit\n';
+if (length(rules) > max_rule_bytes)
 	die('DPI rules exceed transaction size\n');
 
 for (let file, contents in {
