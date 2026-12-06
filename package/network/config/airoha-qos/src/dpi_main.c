@@ -55,9 +55,11 @@ struct hlist_head dpi_flow_ht[DPI_FLOW_HASH_BUCKETS];
 u32 dpi_flow_count;
 
 DEFINE_SPINLOCK(dpi_audit_lock);
-struct dpi_audit_event *dpi_audit_ring;
-u64 dpi_audit_next_seq;
+static struct dpi_audit_event *dpi_audit_ring;
+static u64 dpi_audit_next_seq;
+static u32 dpi_audit_head;
 u32 dpi_audit_count;
+u32 dpi_audit_capacity = DPI_AUDIT_RING_DEFAULT;
 
 struct dpi_dns_dedup {
 	u32 hash;
@@ -180,6 +182,45 @@ void dpi_reset_block_stats(void)
 	spin_unlock_bh(&dpi_apps_lock);
 }
 
+/* Copy the newest count events in chronological order with the ring locked. */
+void dpi_copy_audit_events(struct dpi_audit_event *items, u32 count)
+{
+	u32 start = (dpi_audit_head + dpi_audit_capacity - count) % dpi_audit_capacity;
+	u32 span = min(count, dpi_audit_capacity - start);
+
+	lockdep_assert_held(&dpi_audit_lock);
+	memcpy(items, dpi_audit_ring + start, span * sizeof(*items));
+	memcpy(items + span, dpi_audit_ring, (count - span) * sizeof(*items));
+}
+
+int dpi_resize_audit_ring(u32 capacity)
+{
+	struct dpi_audit_event *ring, *old;
+	u32 count;
+
+	if (!capacity || capacity > DPI_AUDIT_RING_MAX)
+		return -ERANGE;
+	if (capacity == READ_ONCE(dpi_audit_capacity))
+		return 0;
+
+	ring = vzalloc(array_size(capacity, sizeof(*ring)));
+	if (!ring)
+		return -ENOMEM;
+
+	spin_lock_bh(&dpi_audit_lock);
+	old = dpi_audit_ring;
+	count = min(dpi_audit_count, capacity);
+	dpi_copy_audit_events(ring, count);
+	dpi_audit_ring = ring;
+	dpi_audit_head = count == capacity ? 0 : count;
+	dpi_audit_count = count;
+	WRITE_ONCE(dpi_audit_capacity, capacity);
+	spin_unlock_bh(&dpi_audit_lock);
+
+	vfree(old);
+	return 0;
+}
+
 void dpi_clear_audit_ring(void)
 {
 	spin_lock_bh(&dpi_audit_lock);
@@ -193,16 +234,16 @@ void dpi_audit_emit(const struct dpi_tuple_key *key, const u8 *lan_mac,
 		    u16 app_slot, const char *host, u64 bytes)
 {
 	struct dpi_audit_event *ev;
-	u64 seq;
 
-	if (!READ_ONCE(dpi_cfg.audit_enabled) || !dpi_audit_ring || !key)
+	if (!READ_ONCE(dpi_cfg.audit_enabled) || !key)
 		return;
 
 	spin_lock_bh(&dpi_audit_lock);
-	seq = ++dpi_audit_next_seq;
-	ev = &dpi_audit_ring[(seq - 1) & DPI_AUDIT_RING_MASK];
+	ev = &dpi_audit_ring[dpi_audit_head++];
+	if (dpi_audit_head == dpi_audit_capacity)
+		dpi_audit_head = 0;
 	memset(ev, 0, sizeof(*ev));
-	ev->seq = seq;
+	ev->seq = ++dpi_audit_next_seq;
 	ev->ts_sec = ktime_get_real_seconds();
 	ev->family = key->family;
 	ev->proto = key->proto;
@@ -224,7 +265,7 @@ void dpi_audit_emit(const struct dpi_tuple_key *key, const u8 *lan_mac,
 	}
 	if (host && *host)
 		strscpy(ev->host, host, sizeof(ev->host));
-	if (dpi_audit_count < DPI_AUDIT_RING_SIZE)
+	if (dpi_audit_count < dpi_audit_capacity)
 		dpi_audit_count++;
 	spin_unlock_bh(&dpi_audit_lock);
 
@@ -1143,7 +1184,7 @@ static int __init airoha_dpi_init(void)
 	for (i = 0; i < DPI_FLOW_HASH_BUCKETS; i++)
 		INIT_HLIST_HEAD(&dpi_flow_ht[i]);
 
-	dpi_audit_ring = vzalloc(DPI_AUDIT_RING_SIZE * sizeof(*dpi_audit_ring));
+	dpi_audit_ring = vzalloc(array_size(dpi_audit_capacity, sizeof(*dpi_audit_ring)));
 	if (!dpi_audit_ring)
 		return -ENOMEM;
 

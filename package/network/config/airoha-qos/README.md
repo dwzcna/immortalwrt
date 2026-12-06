@@ -33,8 +33,9 @@ before offload. Encrypted ClientHello and unrecognized/fragmented handshakes lim
 domain classification.
 
 Audit capture can run with shaping disabled. It delays flowtable offload for
-eligible connections until the DPI inspection window finishes. The latest 4096
-DPI events remain in memory and can be exported through LuCI. The audit page
+eligible connections until the DPI inspection window finishes. The newest DPI
+events remain in a kernel memory ring and can be exported through LuCI. Set
+`audit_capacity` to retain 1 to 16384 events (default: 4096). The audit page
 uses GDM2 WAN byte counters for throughput and PPE flow-type statistics for its
 hardware table and traffic breakdown. PPE totals describe the current snapshot
 and decrease when entries age out.

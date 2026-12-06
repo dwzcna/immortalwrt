@@ -80,8 +80,8 @@ static inline int dpi_cos_to_user(u8 cos)
 	return -1;
 }
 
-#define DPI_AUDIT_RING_SIZE	4096U
-#define DPI_AUDIT_RING_MASK	(DPI_AUDIT_RING_SIZE - 1U)
+#define DPI_AUDIT_RING_DEFAULT	4096U
+#define DPI_AUDIT_RING_MAX	16384U
 #define DPI_DNS_DEDUP_SLOTS	256U
 #define DPI_DNS_DEDUP_SEC	60U
 
@@ -291,9 +291,8 @@ extern struct hlist_head dpi_flow_ht[DPI_FLOW_HASH_BUCKETS];
 extern u32 dpi_flow_count;
 
 extern spinlock_t dpi_audit_lock;
-extern struct dpi_audit_event *dpi_audit_ring;
-extern u64 dpi_audit_next_seq;
 extern u32 dpi_audit_count;
+extern u32 dpi_audit_capacity;
 
 /* dpi_main.c helpers */
 const char *dpi_source_name(u8 src);
@@ -306,6 +305,8 @@ void dpi_reset_stats_all(void);
 void dpi_clear_all_flows(void);
 void dpi_rebind_flows_ruleset(const struct dpi_ruleset *rs);
 void dpi_clear_audit_ring(void);
+void dpi_copy_audit_events(struct dpi_audit_event *items, u32 count);
+int dpi_resize_audit_ring(u32 capacity);
 void dpi_audit_emit(const struct dpi_tuple_key *key, const u8 *lan_mac,
 		    bool has_mac, u8 cos, u8 source, u8 audit_grp,
 		    u16 app_slot, const char *host, u64 bytes);

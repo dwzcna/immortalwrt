@@ -122,7 +122,7 @@ static int status_show(struct seq_file *m, void *v)
 	const struct dpi_ruleset *rs;
 	u32 n_doms = 0, n_sigs = 0, n_ex = 0;
 	u32 n_bdoms = 0, n_bsigs = 0, bgrp_mask = 0;
-	u32 g;
+	u32 audit_count, audit_capacity, g;
 
 	rcu_read_lock();
 	rs = rcu_dereference(dpi_active_rs);
@@ -154,8 +154,12 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "exempt_rules=%u\n", n_ex);
 	seq_printf(m, "apps_count=%u\n", READ_ONCE(dpi_app_count));
 	seq_printf(m, "flows_tracked=%u\n", READ_ONCE(dpi_flow_count));
-	seq_printf(m, "audit_ring_count=%u\n", READ_ONCE(dpi_audit_count));
-	seq_printf(m, "audit_ring_cap=%u\n", DPI_AUDIT_RING_SIZE);
+	spin_lock_bh(&dpi_audit_lock);
+	audit_count = dpi_audit_count;
+	audit_capacity = dpi_audit_capacity;
+	spin_unlock_bh(&dpi_audit_lock);
+	seq_printf(m, "audit_ring_count=%u\n", audit_count);
+	seq_printf(m, "audit_ring_cap=%u\n", audit_capacity);
 	seq_printf(m, "pkts_inspected=%lld\n", atomic64_read(&dpi_st.pkts_inspected));
 	seq_printf(m, "flows_classified=%lld\n", atomic64_read(&dpi_st.flows_classified));
 	seq_printf(m, "sni_hits=%lld\n", atomic64_read(&dpi_st.sni_hits));
@@ -359,6 +363,17 @@ static ssize_t config_write(struct file *file, const char __user *ubuf,
 		*eq = '\0';
 		key = strim(line);
 		val = strim(eq + 1);
+		if (strcmp(key, "audit_capacity") == 0) {
+			int ret = kstrtouint(val, 10, &v);
+
+			if (!ret)
+				ret = dpi_resize_audit_ring(v);
+			if (ret) {
+				kfree(kbuf);
+				return ret;
+			}
+			continue;
+		}
 		if (kstrtouint(val, 0, &v) != 0)
 			continue;
 
@@ -807,7 +822,7 @@ static void *audit_log_seq_start(struct seq_file *m, loff_t *pos)
 
 	if (!snap || *pos >= snap->count)
 		return NULL;
-	return &snap->items[*pos];
+	return &snap->items[snap->count - 1 - *pos];
 }
 
 static void *audit_log_seq_next(struct seq_file *m, void *v, loff_t *pos)
@@ -817,7 +832,7 @@ static void *audit_log_seq_next(struct seq_file *m, void *v, loff_t *pos)
 	(*pos)++;
 	if (!snap || *pos >= snap->count)
 		return NULL;
-	return &snap->items[*pos];
+	return &snap->items[snap->count - 1 - *pos];
 }
 
 static void audit_log_seq_stop(struct seq_file *m, void *v)
@@ -871,23 +886,23 @@ static int audit_log_open(struct inode *inode, struct file *file)
 {
 	struct audit_log_snap *snap;
 	struct seq_file *m;
-	u32 cnt, i;
-	u64 head;
+	u32 capacity;
 	int ret;
 
-	snap = vmalloc(struct_size(snap, items, DPI_AUDIT_RING_SIZE));
-	if (!snap)
-		return -ENOMEM;
+	for (;;) {
+		capacity = READ_ONCE(dpi_audit_capacity);
+		snap = vmalloc(struct_size(snap, items, capacity));
+		if (!snap)
+			return -ENOMEM;
 
-	spin_lock_bh(&dpi_audit_lock);
-	cnt = min_t(u32, dpi_audit_count, DPI_AUDIT_RING_SIZE);
-	head = dpi_audit_next_seq;
-	snap->count = cnt;
-	for (i = 0; i < cnt; i++) {
-		u64 idx = (head - 1 - i) & DPI_AUDIT_RING_MASK;
-
-		snap->items[i] = dpi_audit_ring[idx];
+		spin_lock_bh(&dpi_audit_lock);
+		if (dpi_audit_count <= capacity)
+			break;
+		spin_unlock_bh(&dpi_audit_lock);
+		vfree(snap);
 	}
+	snap->count = dpi_audit_count;
+	dpi_copy_audit_events(snap->items, snap->count);
 	spin_unlock_bh(&dpi_audit_lock);
 
 	ret = seq_open(file, &audit_log_seq_ops);

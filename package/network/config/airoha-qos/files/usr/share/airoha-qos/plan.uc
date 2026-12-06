@@ -91,6 +91,7 @@ const audit = global.audit == '1';
 const inspect = audit || (shaping && global.dpi != '0');
 const classify = shaping && global.dpi != '0';
 let dpi_config = [
+	`audit_capacity=${integer(global.audit_capacity ?? 4096, 1, 16384, 'retained audit events')}`,
 	`anti_bt=${classify && global.anti_bt == '1' ? 1 : 0}`,
 	`audit_enabled=${audit ? 1 : 0}`,
 	`audit_quic=${inspect && global.audit_quic != '0' ? 1 : 0}`,
