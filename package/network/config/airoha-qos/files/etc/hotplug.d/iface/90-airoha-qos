@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+case "$ACTION" in
+	ifup|ifupdate|ifdown)
+		[ "$(uci -q get airoha_qos.global.enabled)" = 1 ] &&
+			[ "$INTERFACE" = "$(uci -q get airoha_qos.global.interface)" ] &&
+			/etc/init.d/airoha-qos enabled &&
+			/etc/init.d/airoha-qos reload
+		;;
+esac
+exit 0

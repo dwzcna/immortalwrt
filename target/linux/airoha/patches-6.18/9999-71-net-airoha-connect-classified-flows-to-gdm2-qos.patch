@@ -1,0 +1,291 @@
+From: Devin <devin@cognition.ai>
+Subject: [PATCH] net: airoha: connect classified flows to GDM2 hardware QoS
+
+When enabled, send CPU traffic through the GDM2 HTB leaf and write
+the same QDMA channel and queue to the TX descriptor as PPE uses
+for an offloaded flow. Preserve DSCP and the default driver paths.
+
+Allow nft flowtable to wait for a conntrack classification mark in
+the initial namespace, and retire bridge shortcuts that could skip
+classification.
+
+Signed-off-by: Devin <devin@cognition.ai>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3435,6 +3435,18 @@
+ 	return 0;
+ }
+ 
++/* A GDM2 HTB leaf has a logical TX queue beyond the DMA ring indexes.
++ * CPU packets use the leaf qdisc, but its DMA descriptor must still carry
++ * the physical GDM2 channel and classified queue.
++ */
++static bool airoha_gdm2_qos_leaf(const struct airoha_gdm_dev *dev)
++{
++	return READ_ONCE(airoha_ppe_qos_mode) &&
++	       dev->port->id == AIROHA_GDM2_IDX &&
++	       !test_bit(AIROHA_DEV_F_PON, &dev->flags) &&
++	       test_bit(AIROHA_GDM2_IDX, dev->qos_sq_bmap);
++}
++
+ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 				   struct sk_buff *skb,
+ 				   struct net_device *sb_dev)
+@@ -3443,6 +3455,9 @@
+ 	struct airoha_gdm_port *port = dev->port;
+ 	int queue, channel;
+ 
++	if (airoha_gdm2_qos_leaf(dev))
++		return AIROHA_NUM_TX_RING + AIROHA_GDM2_IDX;
++
+ 	/* For dsa device select QoS channel according to the dsa user port
+ 	 * index, rely on port id otherwise. Select QoS queue based on the
+ 	 * skb priority.
+@@ -3767,14 +3782,22 @@
+ 						     pon_tag));
+ 		nboq = channel;
+ 	} else {
++		u8 channel = qid / AIROHA_NUM_QOS_QUEUES;
++		u8 queue = qid % AIROHA_NUM_QOS_QUEUES;
++
+ 		tag = airoha_get_dsa_tag(skb, owner_netdev);
+-		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-				  (airoha_gdm4_dedicated_channel(dev) &&
+-				   !netdev_uses_dsa(owner_netdev)) ?
+-				  AIROHA_GDM4_LAN_QOS_CHANNEL :
+-				  qid / AIROHA_NUM_QOS_QUEUES) |
+-		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-				  qid % AIROHA_NUM_QOS_QUEUES) |
++		if (airoha_gdm4_dedicated_channel(dev) &&
++		    !netdev_uses_dsa(owner_netdev))
++			channel = AIROHA_GDM4_LAN_QOS_CHANNEL;
++		else if (skb_get_queue_mapping(skb) ==
++			 AIROHA_NUM_TX_RING + AIROHA_GDM2_IDX &&
++			 airoha_gdm2_qos_leaf(dev)) {
++			channel = AIROHA_GDM2_IDX;
++			queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
++		}
++
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, channel) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, queue) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+ 		nboq = dev->nbq;
+ 	}
+@@ -4304,7 +4327,8 @@
+ static int airoha_tc_setup_qdisc_ets(struct net_device *dev,
+ 				     struct tc_ets_qopt_offload *opt)
+ {
+-	int channel;
++	struct airoha_gdm_dev *gdm = netdev_priv(dev);
++	int channel, err;
+ 
+ 	if (opt->parent == TC_H_ROOT)
+ 		return -EINVAL;
+@@ -4313,11 +4337,19 @@
+ 
+ 	switch (opt->command) {
+ 	case TC_ETS_REPLACE:
+-		return airoha_qdma_set_tx_ets_sched(dev, channel, opt);
++		err = airoha_qdma_set_tx_ets_sched(dev, channel, opt);
++		if (!err)
++			gdm->qos_stats[channel].ets_handle = opt->handle;
++		return err;
+ 	case TC_ETS_DESTROY:
++		if (gdm->qos_stats[channel].ets_handle != opt->handle)
++			return 0;
++		gdm->qos_stats[channel].ets_handle = 0;
+ 		/* PRIO is default qdisc scheduler */
+ 		return airoha_qdma_set_tx_prio_sched(dev, channel);
+ 	case TC_ETS_STATS:
++		if (gdm->qos_stats[channel].ets_handle != opt->handle)
++			return -EOPNOTSUPP;
+ 		return airoha_qdma_get_tx_ets_stats(dev, channel, opt);
+ 	default:
+ 		return -EOPNOTSUPP;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -563,8 +563,12 @@
+ 	u8 seen;
+ };
+ 
++extern bool airoha_ppe_qos_mode;
++
+ struct airoha_flow_data {
+ 	struct ethhdr eth;
++	u32 priority;
++	bool priority_valid;
+ 
+ 	union {
+ 		struct {
+@@ -747,6 +751,7 @@
+ 
+ 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
+ 	struct {
++		u32 ets_handle;
+ 		u32 cpu_tx_packets;
+ 		u32 fwd_tx_packets;
+ 	} qos_stats[AIROHA_NUM_QOS_CHANNELS];
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -59,6 +59,14 @@
+ static unsigned int airoha_ppe_soe_inline_force_commit_probe_window = 8;
+ static struct airoha_ppe *airoha_ppe_active;
+ 
++/* Classification must run before an L2 shortcut can bypass netfilter. */
++bool airoha_ppe_qos_mode;
++static int airoha_ppe_set_qos_mode(const char *val,
++				   const struct kernel_param *kp);
++module_param_call(qos_mode, airoha_ppe_set_qos_mode, param_get_bool,
++		  &airoha_ppe_qos_mode, 0600);
++MODULE_PARM_DESC(qos_mode, "Require classified L4 flows and disable L2 shortcuts");
++
+ static int airoha_ppe_set_bind_rate(const char *val,
+ 				    const struct kernel_param *kp);
+ static int airoha_ppe_get_bind_rate(char *buf, const struct kernel_param *kp);
+@@ -640,7 +648,9 @@
+ 				    airoha_gdm4_dedicated_channel(dev))
+ 					channel = AIROHA_GDM4_LAN_QOS_CHANNEL;
+ 			}
+-			priority = rt_tos2priority(dsfield);
++			priority = READ_ONCE(airoha_ppe_qos_mode) &&
++				   data->priority_valid ? data->priority :
++				   rt_tos2priority(dsfield);
+ 			priority = priority % AIROHA_NUM_QOS_QUEUES;
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+ 				 FIELD_PREP(AIROHA_FOE_QID, priority);
+@@ -2394,7 +2404,7 @@
+ 	struct hlist_node *n;
+ 	u32 index, state;
+ 
+-	if (!local)
++	if (!local && !READ_ONCE(airoha_ppe_qos_mode))
+ 		bridge_ready = airoha_ppe_foe_prepare_bridge_subflow(ppe, skb,
+ 								     &bridge_hwe);
+ 
+@@ -2413,7 +2423,7 @@
+ 		PPE_PKT_TYPE_BRIDGE;
+ 	if (native_l2b) {
+ 		/* Native L2B does not use the software L4 hash bucket. */
+-		if (local)
++		if (local || READ_ONCE(airoha_ppe_qos_mode))
+ 			goto unlock;
+ 		goto l2_lookup;
+ 	}
+@@ -2429,7 +2439,8 @@
+ 			continue;
+ 		}
+ 
+-		if ((local && e->type == FLOW_TYPE_L2) ||
++		if (((local || READ_ONCE(airoha_ppe_qos_mode)) &&
++		     e->type == FLOW_TYPE_L2) ||
+ 		    !airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+@@ -2445,7 +2456,7 @@
+ 
+ 	if (commit_done)
+ 		goto unlock;
+-	if (local)
++	if (local || READ_ONCE(airoha_ppe_qos_mode))
+ 		goto unlock;
+ 
+ l2_lookup:
+@@ -2763,6 +2774,9 @@
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			data.priority = act->priority;
++			data.priority_valid = true;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -3110,6 +3124,54 @@
+ 	return err;
+ }
+ 
++static int airoha_ppe_set_qos_mode(const char *val,
++				   const struct kernel_param *kp)
++{
++	struct airoha_ppe *ppe;
++	bool enabled;
++	u32 hash;
++	int err;
++
++	err = kstrtobool(val, &enabled);
++	if (err)
++		return err;
++
++	mutex_lock(&flow_offload_mutex);
++	WRITE_ONCE(airoha_ppe_qos_mode, enabled);
++	ppe = READ_ONCE(airoha_ppe_active);
++	if (enabled && ppe) {
++		/* Retire L2 shortcuts that would bypass the forward hook.
++		 * Keep the lock hold bounded while reading the hardware table.
++		 */
++		for (hash = 0; hash < airoha_ppe_get_total_num_entries(ppe); hash++) {
++			struct airoha_flow_table_entry *owner;
++			struct airoha_foe_entry *hwe;
++			int ret = 0;
++
++			spin_lock_bh(&ppe_lock);
++			hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++			owner = ppe->foe_owner[hash];
++			if (hwe && FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) ==
++			    AIROHA_FOE_STATE_BIND &&
++			    ((owner && owner->type == FLOW_TYPE_L2_SUBFLOW) ||
++			     FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
++			     PPE_PKT_TYPE_BRIDGE)) {
++				struct airoha_foe_entry retired = *hwe;
++
++				retired.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++				ret = airoha_ppe_foe_commit_entry(ppe, &retired,
++								  hash, false, NULL);
++			}
++			spin_unlock_bh(&ppe_lock);
++			if (ret && !err)
++				err = ret;
++			cond_resched();
++		}
++	}
++	mutex_unlock(&flow_offload_mutex);
++	return err;
++}
++
+ static int airoha_ppe_set_bind_rate(const char *val,
+ 				    const struct kernel_param *kp)
+ {
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -22,6 +22,14 @@
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
++/* Optional classification gate. Zero preserves the normal offload policy. */
++#ifdef CONFIG_NF_CONNTRACK_MARK
++static unsigned int classification_mark;
++module_param(classification_mark, uint, 0600);
++MODULE_PARM_DESC(classification_mark,
++		 "Conntrack mark bits required before flow offload in init_net");
++#endif
++
+ static void nft_flow_set_dscp(const struct nft_pktinfo *pkt,
+ 			      struct flow_offload *flow,
+ 			      enum ip_conntrack_dir dir)
+@@ -123,6 +131,15 @@
+ 	if (!ct)
+ 		goto out;
+ 
++#ifdef CONFIG_NF_CONNTRACK_MARK
++	if (net_eq(nft_net(pkt), &init_net)) {
++		u32 required = READ_ONCE(classification_mark);
++
++		if ((READ_ONCE(ct->mark) & required) != required)
++			goto out;
++	}
++#endif
++
+ 	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
+ 	case IPPROTO_TCP:
+ 		thoff = nft_thoff(pkt);

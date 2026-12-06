@@ -1,0 +1,196 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+
+state=/var/run/airoha-qos
+proc=/proc/airoha_dpi
+gate=/sys/module/nft_flow_offload/parameters/classification_mark
+ppe=/sys/module/airoha_eth/parameters/qos_mode
+mkdir -p "$state"
+chmod 700 "$state"
+exec 9>"$state/lock"
+flock -x 9
+
+valid_device() {
+	case "$1" in ''|*[!A-Za-z0-9_.:-]*) return 1;; esac
+	[ "${#1}" -le 15 ]
+}
+
+restore() {
+	[ -f "$state/device" ] || [ -f "$state/audit" ] || return 0
+	local owned_device error=0
+	rm -f "$state/firewall/active.nft"
+	# Leave the forwarding policy usable even if an earlier apply was interrupted.
+	if [ -w "$proc/config" ]; then
+		printf 'enabled=0\naudit_enabled=0\n' > "$proc/config" || error=1
+	fi
+	owned_device=$(cat "$state/device" 2>/dev/null) || owned_device=
+	if valid_device "$owned_device" && tc qdisc show dev "$owned_device" 2>/dev/null |
+		grep -q '^qdisc htb a100: root'; then
+		tc qdisc del dev "$owned_device" root || error=1
+	fi
+	if nft list table inet airoha_qos >/dev/null 2>&1; then
+		nft delete table inet airoha_qos || error=1
+	fi
+	if [ -w "$proc/config" ]; then
+		printf 'clear_flows\nflush_offload\n' > "$proc/config" || error=1
+	fi
+	if [ -f "$state/gate" ] && [ -w "$gate" ]; then
+		cat "$state/gate" > "$gate" || error=1
+	fi
+	if [ -f "$state/ppe" ] && [ -w "$ppe" ]; then
+		cat "$state/ppe" > "$ppe" || error=1
+	fi
+	[ "$error" -eq 0 ] || return 1
+	rm -f "$state/device" "$state/audit" "$state/gate" "$state/ppe" "$state/active"
+}
+
+failed() {
+	trap - EXIT
+	exec 2>&3
+	[ -s "$state/error" ] || echo 'Failed to apply AN7581 QoS' > "$state/error"
+	cat "$state/error" >&2
+	logger -t airoha-qos "$(cat "$state/error")"
+	if [ "$changed" = 1 ]; then
+		restore || logger -t airoha-qos 'QoS rollback incomplete'
+	fi
+	rm -rf "$state/plan"
+	exit 1
+}
+
+case "${1:-}" in
+	stop)
+		restore
+		exit
+		;;
+	apply) ;;
+	*) echo 'Usage: airoha-qos apply|stop' >&2; exit 1;;
+esac
+
+config_load airoha_qos
+config_get_bool enabled global enabled 0
+config_get_bool audit global audit 0
+if [ "$enabled" -eq 0 ] && [ "$audit" -eq 0 ]; then
+	restore
+	rm -f "$state/error"
+	exit
+fi
+
+# EXIT catches validation and command failures, including partial tc installs.
+changed=0
+trap failed EXIT
+exec 3>&2 2>"$state/error"
+tr '\0' '\n' </proc/device-tree/compatible | grep -q '^gemtek,xr1710g' || {
+	echo 'This backend requires an XR1710G with the AN7581 QoS patches' >&2
+	exit 1
+}
+
+[ -w "$proc/rules" ] || modprobe airoha-dpi
+[ -w "$gate" ] || modprobe nft_flow_offload
+[ -w "$gate" ] && [ -w "$proc/rules" ] || {
+	echo 'Matching audit kernel patches/modules are missing' >&2
+	exit 1
+}
+rm -rf "$state/plan"
+mkdir "$state/plan"
+if [ "$enabled" -eq 0 ]; then
+	ucode /usr/share/airoha-qos/plan.uc "$state/plan" audit
+	changed=1
+	restore
+	cat "$gate" > "$state/gate"
+	touch "$state/audit"
+	printf '2147483648\n' > "$gate"
+	printf 'clear_flows\nflush_offload\n' > "$proc/config"
+	while IFS= read -r rule; do
+		printf '%s\n' "$rule" > "$proc/rules"
+	done < "$state/plan/rules"
+	cat "$state/plan/config" > "$proc/config"
+	rm -rf "$state/plan"
+	rm -f "$state/error"
+	trap - EXIT
+	exit
+fi
+
+config_get interface global interface wan
+case "$interface" in ''|*[!A-Za-z0-9_]*) echo 'Invalid logical WAN interface' >&2; exit 1;; esac
+reply=$(ubus call "network.interface.$interface" status)
+json_load "$reply"
+json_get_var device device
+json_get_var up up
+[ "$up" = 1 ] && valid_device "$device" || {
+	echo 'WAN is down or has no underlying device' >&2
+	changed=1
+	exit 1
+}
+
+# netifd device skips the PPP netdev. Follow VLAN lower links to the GDM netdev.
+depth=0
+while [ "$depth" -lt 8 ]; do
+	set -- /sys/class/net/"$device"/lower_*
+	[ -e "$1" ] || break
+	[ "$#" -eq 1 ] || { echo 'Ambiguous WAN lower devices' >&2; exit 1; }
+	device=${1##*/lower_}
+	valid_device "$device" || exit 1
+	depth=$((depth + 1))
+done
+# The current HTB backend reserves GDM2 channel 2. GDM4 needs WAN loopback.
+[ "$(basename "$(readlink -f "/sys/class/net/$device/of_node")")" = 'ethernet@2' ] || {
+	echo 'Upload offload currently requires GDM2 (wan10g0)' >&2
+	exit 1
+}
+
+[ -w "$ppe" ] || {
+	echo 'Matching QoS kernel patches/modules are missing' >&2
+	exit 1
+}
+ucode /usr/share/airoha-qos/plan.uc "$state/plan"
+nft -c -f "$state/plan/nft"
+
+# Never replace an existing SQM, CAKE, fq_codel or other administrator qdisc.
+root=$(tc qdisc show dev "$device" | grep ' root ' || true)
+if [ -n "$root" ]; then
+	case "$root" in
+		'qdisc mq '*|'qdisc noqueue '*) ;;
+		'qdisc htb a100: root'*)
+			[ -f "$state/device" ] && [ "$(cat "$state/device")" = "$device" ] || {
+				echo 'Root qdisc a100: is owned by another configuration' >&2
+				exit 1
+			}
+			;;
+		*) echo 'WAN already has a root qdisc; stop the existing QoS service first' >&2; exit 1;;
+	esac
+fi
+
+# Roll back the previous generation only after the new plan validates.
+changed=1
+restore
+cat "$gate" > "$state/gate"
+cat "$ppe" > "$state/ppe"
+printf '%s\n' "$device" > "$state/device"
+printf '2147483648\n' > "$gate"
+printf 'enabled=0\naudit_enabled=0\nclear_flows\nflush_offload\n' > "$proc/config"
+printf '1\n' > "$ppe"
+while IFS= read -r rule; do
+	printf '%s\n' "$rule" > "$proc/rules"
+done < "$state/plan/rules"
+rate=$(cat "$state/plan/rate")
+tc qdisc replace dev "$device" root handle a100: htb offload default 2
+tc class replace dev "$device" parent a100: classid a100:2 htb rate "${rate}kbit" ceil "${rate}kbit" quantum 65536
+tc qdisc replace dev "$device" parent a100:2 handle a200: ets bands 8 \
+	quanta 3028 4542 7570 12112 18168 24224 34822 46934 \
+	priomap 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7
+tc qdisc show dev "$device" | grep -Eq '^qdisc ets a200: .* offloaded([[:space:]]|$)' || {
+	echo 'The WAN device did not offload the ETS scheduler' >&2
+	exit 1
+}
+mkdir -p "$state/firewall"
+mv "$state/plan/nft" "$state/firewall/active.nft"
+nft -f "$state/firewall/active.nft"
+cat "$state/plan/config" > "$proc/config"
+printf '%s\n' "$device" > "$state/active"
+rm -rf "$state/plan"
+rm -f "$state/error"
+trap - EXIT
